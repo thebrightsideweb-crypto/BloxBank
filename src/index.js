@@ -5,8 +5,7 @@ const path = require("node:path");
 const {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
   PermissionFlagsBits, ChannelType, EmbedBuilder, ActionRowBuilder,
-  StringSelectMenuBuilder, ButtonBuilder, ButtonStyle, ModalBuilder,
-  TextInputBuilder, TextInputStyle, PermissionsBitField
+  StringSelectMenuBuilder, ButtonBuilder, ButtonStyle
 } = require("discord.js");
 
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -40,6 +39,9 @@ const defaultDB = () => ({
         "Never share passwords or payment credentials."
       ]
     },
+    welcome: { enabled: false, channelId: null, message: "Welcome {user} to **{server}**! You are member **#{memberCount}**." },
+    goodbye: { enabled: false, channelId: null, message: "**{username}** has left **{server}**. We now have {memberCount} members." },
+    joinRoleIds: [],
     categories: [
       { name: "General Support", description: "Questions and general assistance", emoji: "🎫" },
       { name: "Account Support", description: "Help with your account", emoji: "👤" },
@@ -54,13 +56,20 @@ const defaultDB = () => ({
 let db;
 try { db = fs.existsSync(DB_PATH) ? JSON.parse(fs.readFileSync(DB_PATH, "utf8")) : defaultDB(); }
 catch (e) { console.error("Could not read database; starting a fresh database.", e); db = defaultDB(); }
+// Backfill settings when upgrading an existing tickets.json database.
+const freshConfig = defaultDB().config;
+for (const [key, value] of Object.entries(freshConfig)) {
+  if (db.config[key] === undefined) db.config[key] = value;
+}
 function saveDB() {
   db.updatedAt = new Date().toISOString();
   fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
 }
 saveDB();
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+// GuildMembers is required for join/leave events and automatic join roles.
+// Also enable Server Members Intent in the Discord Developer Portal (Bot page).
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 const commands = [
   new SlashCommandBuilder().setName("sendticketpanel").setDescription("Send the BloxBank support ticket panel here."),
   new SlashCommandBuilder().setName("ticketconfig").setDescription("Configure the ticket system.")
@@ -85,6 +94,22 @@ const commands = [
         .addStringOption(o => o.setName("emoji").setDescription("Emoji (optional)").setMaxLength(32)))
       .addSubcommand(s => s.setName("remove").setDescription("Remove a dropdown category.").addStringOption(o => o.setName("name").setDescription("Exact category name").setRequired(true)))
       .addSubcommand(s => s.setName("list").setDescription("List dropdown categories."))),
+  new SlashCommandBuilder().setName("welcomeconfig").setDescription("Configure welcome messages.")
+    .addSubcommand(s => s.setName("enable").setDescription("Enable welcome messages."))
+    .addSubcommand(s => s.setName("disable").setDescription("Disable welcome messages."))
+    .addSubcommand(s => s.setName("channel").setDescription("Set the welcome message channel.").addChannelOption(o => o.setName("channel").setDescription("Text channel").addChannelTypes(ChannelType.GuildText).setRequired(true)))
+    .addSubcommand(s => s.setName("message").setDescription("Set the welcome message.").addStringOption(o => o.setName("text").setDescription("Use {user}, {username}, {server}, {memberCount}").setMaxLength(1800).setRequired(true)))
+    .addSubcommand(s => s.setName("show").setDescription("Show welcome configuration.")),
+  new SlashCommandBuilder().setName("goodbyeconfig").setDescription("Configure goodbye messages.")
+    .addSubcommand(s => s.setName("enable").setDescription("Enable goodbye messages."))
+    .addSubcommand(s => s.setName("disable").setDescription("Disable goodbye messages."))
+    .addSubcommand(s => s.setName("channel").setDescription("Set the goodbye message channel.").addChannelOption(o => o.setName("channel").setDescription("Text channel").addChannelTypes(ChannelType.GuildText).setRequired(true)))
+    .addSubcommand(s => s.setName("message").setDescription("Set the goodbye message.").addStringOption(o => o.setName("text").setDescription("Use {user}, {username}, {server}, {memberCount}").setMaxLength(1800).setRequired(true)))
+    .addSubcommand(s => s.setName("show").setDescription("Show goodbye configuration.")),
+  new SlashCommandBuilder().setName("joinrole").setDescription("Configure roles automatically given to new members.")
+    .addSubcommand(s => s.setName("add").setDescription("Add an automatic join role.").addRoleOption(o => o.setName("role").setDescription("Role to give new members").setRequired(true)))
+    .addSubcommand(s => s.setName("remove").setDescription("Remove an automatic join role.").addRoleOption(o => o.setName("role").setDescription("Role to stop assigning").setRequired(true)))
+    .addSubcommand(s => s.setName("list").setDescription("List automatic join roles.")),
   new SlashCommandBuilder().setName("ticket").setDescription("Manage the ticket you are viewing.")
     .addSubcommand(s => s.setName("close").setDescription("Close this ticket."))
     .addSubcommand(s => s.setName("reopen").setDescription("Reopen this ticket (staff only)."))
@@ -206,6 +231,46 @@ async function createTicket(interaction, category) {
   await interaction.reply({ content: `Your private ticket has been created: ${channel}`, ephemeral: true });
 }
 
+function renderMemberMessage(template, member) {
+  return String(template || "")
+    .replaceAll("{user}", `<@${member.id}>`)
+    .replaceAll("{username}", member.user.username)
+    .replaceAll("{server}", member.guild.name)
+    .replaceAll("{memberCount}", String(member.guild.memberCount));
+}
+
+client.on("guildMemberAdd", async member => {
+  const cfg = db.config;
+  for (const roleId of (cfg.joinRoleIds || [])) {
+    const role = member.guild.roles.cache.get(roleId);
+    if (!role) continue;
+    try { await member.roles.add(role, "Configured BloxBank automatic join role"); }
+    catch (error) { console.error(`Could not assign join role ${roleId}:`, error.message); }
+  }
+  if (cfg.welcome?.enabled && cfg.welcome.channelId) {
+    const channel = member.guild.channels.cache.get(cfg.welcome.channelId);
+    if (channel?.isTextBased()) {
+      try {
+        await channel.send({ content: renderMemberMessage(cfg.welcome.message, member), allowedMentions: { users: [member.id] } });
+      } catch (error) { console.error("Welcome message failed:", error.message); }
+    }
+  }
+  await dbPost(member.guild, "member_joined", { userId: member.id, username: member.user.username, assignedJoinRoles: cfg.joinRoleIds || [] });
+});
+
+client.on("guildMemberRemove", async member => {
+  const cfg = db.config;
+  if (cfg.goodbye?.enabled && cfg.goodbye.channelId) {
+    const channel = member.guild.channels.cache.get(cfg.goodbye.channelId);
+    if (channel?.isTextBased()) {
+      try {
+        await channel.send({ content: renderMemberMessage(cfg.goodbye.message, member), allowedMentions: { parse: [] } });
+      } catch (error) { console.error("Goodbye message failed:", error.message); }
+    }
+  }
+  await dbPost(member.guild, "member_left", { userId: member.id, username: member.user.username });
+});
+
 client.once("ready", async () => {
   console.log(`Logged in as ${client.user.tag}`);
   try {
@@ -224,6 +289,35 @@ client.on("interactionCreate", async interaction => {
         if (!isAdmin(interaction.member)) return interaction.reply({ content: "Only server administrators can send the ticket panel.", ephemeral: true });
         await interaction.channel.send({ embeds: [panelEmbed()], components: panelRows() });
         return interaction.reply({ content: "BloxBank ticket panel sent.", ephemeral: true });
+      }
+      if (["welcomeconfig", "goodbyeconfig", "joinrole"].includes(interaction.commandName)) {
+        if (!isAdmin(interaction.member)) return interaction.reply({ content: "You need Administrator permission to configure this feature.", ephemeral: true });
+        const sub = interaction.options.getSubcommand();
+        let message = "Configuration updated.";
+        if (interaction.commandName === "joinrole") {
+          const role = interaction.options.getRole("role");
+          if (sub === "add") {
+            if (!db.config.joinRoleIds.includes(role.id)) db.config.joinRoleIds.push(role.id);
+            message = `New members will be given ${role}. Make sure the bot's role is higher than this role and it has Manage Roles.`;
+          } else if (sub === "remove") {
+            db.config.joinRoleIds = db.config.joinRoleIds.filter(id => id !== role.id);
+            message = `Removed ${role} from automatic join roles.`;
+          } else {
+            message = db.config.joinRoleIds.map(id => `<@&${id}>`).join(", ") || "No automatic join roles configured.";
+          }
+        } else {
+          const key = interaction.commandName === "welcomeconfig" ? "welcome" : "goodbye";
+          const cfg = db.config[key];
+          if (sub === "enable") { cfg.enabled = true; message = `${key === "welcome" ? "Welcome" : "Goodbye"} messages enabled.`; }
+          else if (sub === "disable") { cfg.enabled = false; message = `${key === "welcome" ? "Welcome" : "Goodbye"} messages disabled.`; }
+          else if (sub === "channel") { cfg.channelId = interaction.options.getChannel("channel").id; message = `${key === "welcome" ? "Welcome" : "Goodbye"} channel set to <#${cfg.channelId}>.`; }
+          else if (sub === "message") { cfg.message = interaction.options.getString("text"); message = `Message updated. Placeholders: {user}, {username}, {server}, {memberCount}.`; }
+          else { message = `Enabled: **${cfg.enabled}**\nChannel: ${cfg.channelId ? `<#${cfg.channelId}>` : "Not set"}\nMessage: ${cfg.message}`; }
+        }
+        saveDB();
+        await interaction.reply({ content: message, ephemeral: true });
+        await dbPost(interaction.guild, "member_features_config_updated", { command: interaction.commandName, sub, by: interaction.user.id, config: { welcome: db.config.welcome, goodbye: db.config.goodbye, joinRoleIds: db.config.joinRoleIds } });
+        return;
       }
       if (interaction.commandName === "ticketconfig") {
         if (!isAdmin(interaction.member)) return interaction.reply({ content: "You need Administrator permission to configure tickets.", ephemeral: true });
